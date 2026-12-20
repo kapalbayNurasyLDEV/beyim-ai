@@ -2,5 +2,7 @@ node_modules/
 .tools/
 data/
 dist/
-.env
+.env*
+!.env.example
+.vercel/
 *.log

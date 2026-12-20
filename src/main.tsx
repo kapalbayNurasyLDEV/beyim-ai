@@ -12,10 +12,18 @@ const navs:Record<string,[string,string[]][]>={
  parent:[['Learning workspace',['Dashboard','Child’s Progress','Weekly Reports','AI Recommendations']],['Account',['Profile']]],
  teacher:[['Learning workspace',['Dashboard','My Students','Assignments','Performance Analytics','Reports']],['Account',['Profile']]]
 };
-async function api(path:string,body?:any) {
+let browserDemoMode=false;
+async function api(path:string,body?:any):Promise<any> {
+  if(browserDemoMode){const {browserDemoApi}=await import('./browserDemo');return browserDemoApi(path,body);}
   const r=await fetch('/api'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const contentType=r.headers.get('content-type')||'';
+  if(path==='/session'&&location.hostname.endsWith('.vercel.app')&&!contentType.includes('application/json')){
+    browserDemoMode=true;const {browserDemoApi}=await import('./browserDemo');return browserDemoApi(path);
+  }
+  if(!contentType.includes('application/json'))throw new Error('API unavailable. Please check the deployment settings.');
   const data=await r.json();
   if(!r.ok) throw new Error(data.error||'Request failed');
+  if(path==='/session'&&data.browserDemo){browserDemoMode=true;const {browserDemoApi}=await import('./browserDemo');return browserDemoApi(path);}
   return data;
 }
 const AppContext=createContext<any>(null);
@@ -47,6 +55,7 @@ function Auth({onAuth,demo,lang,setLang}:{onAuth:(v:any)=>void,demo:boolean,lang
     </section>
     <section className="auth-form"><div className="auth-form-inner"><div className="auth-icon"><GraduationCap size={25}/></div>
      <h2>{register?t('Create account'):t('Welcome to Beyim AI')}</h2><p className="muted">{register?t('Start your learning journey.'):t('Sign in to your learning workspace.')}</p>
+     {browserDemoMode&&<div className="demo-warning">Browser demo. Accounts and progress stay on this device. Do not use a real password.</div>}
      <form onSubmit={submit}>
       {register&&<><label>{t('Choose your account type')}</label><div className="role-picker">{['student','parent','teacher'].map(r=><button type="button" className={role===r?'selected':''} onClick={()=>setRole(r)} key={r}>{t(r[0].toUpperCase()+r.slice(1))}</button>)}</div><label>{t('Full name')}<input required value={name} onChange={e=>setName(e.target.value)} placeholder="Your name" maxLength={80}/></label></>}
       <label>{t('Email')}<input type="email" required value={email} onChange={e=>setEmail(e.target.value)} placeholder="you@example.com"/></label>
@@ -97,7 +106,7 @@ function App() {
     {notice&&<Notifications/>}</div><div className="top-divider"/><div className="popover-anchor"><button className="top-user" onClick={()=>{setAccountOpen(!accountOpen);setNotice(false);}}><span className="avatar avatar-sm">{initials(user.name)}</span><span className="top-user-name">{firstName(user.name)}</span><ChevronDown size={15}/></button>
     {accountOpen&&<div className="dropdown account-menu"><button onClick={()=>go('profile')}><UserRound size={16}/>{t('Profile')}</button><button onClick={logout}><LogOut size={16}/>{t('Sign out')}</button></div>}</div>
    </div></header>
-   <main className="content">{error&&<div className="error">{error}</div>}{valid?<Page key={route}/>:<div className="empty">This page is unavailable for your account. <button className="text-button" onClick={()=>go(user.role==='student'?'home':'dashboard')}>Return to dashboard</button></div>}</main>
+   <main className="content">{browserDemoMode&&<div className="demo-warning">Browser demo · Progress is stored on this device only.</div>}{error&&<div className="error">{error}</div>}{valid?<Page key={route}/>:<div className="empty">This page is unavailable for your account. <button className="text-button" onClick={()=>go(user.role==='student'?'home':'dashboard')}>Return to dashboard</button></div>}</main>
   </div>
   {user.role==='student'&&<><button className="chat-fab" aria-label={t('AI Assistant')} onClick={()=>setChatOpen(!chatOpen)}>{chatOpen?<X size={24}/>:<MessageCircle size={24}/>}</button>{chatOpen&&<Chat close={()=>setChatOpen(false)}/>}</>}
   {toast&&<div className="toast"><CheckCircle2 size={18}/>{toast}</div>}

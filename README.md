@@ -1,5 +1,7 @@
 # Beyim AI
 
+For Vercel setup, including browser demo mode and optional shared Turso storage, see [DEPLOY-VERCEL-KK.md](DEPLOY-VERCEL-KK.md).
+
 For a persistent cloud deployment, see [DEPLOY-KK.md](DEPLOY-KK.md) and the Render configuration in `render.yaml`.
 
 An adaptive English learning MVP with student, parent and teacher workspaces. The application uses React, TypeScript, Vite, Node.js and SQLite.

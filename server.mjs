@@ -20,18 +20,18 @@ function selectExercises(topic,round,assessment,weakRules=[]) {
   return all.map((q,id)=>({...q,id}));
 }
 export function createApp(db,{demo=demoEnabled()}={}) {
-  if(demo) seed(db);
+  const ready=demo?seed(db):Promise.resolve();
   const attempts=new Map();
-  const userById=id=>db.prepare('SELECT * FROM users WHERE id=?').get(id);
-  const canView=(u,id)=>u.role==='student'?u.id===Number(id):!!db.prepare('SELECT 1 FROM relationships WHERE user_id=? AND student_id=?').get(u.id,Number(id));
-  const history=id=>db.prepare('SELECT * FROM progress WHERE student_id=? ORDER BY created DESC,id DESC').all(id).map(p=>({...p,details:JSON.parse(p.details)}));
-  const save=(u,kind,topic,score,minutes,details)=>{
-    db.prepare('INSERT INTO progress(student_id,kind,topic,score,minutes,details,created) VALUES(?,?,?,?,?,?,?)').run(u.id,kind,topic,score,minutes,JSON.stringify(details),now());
+  const userById=async id=>await db.prepare('SELECT * FROM users WHERE id=?').get(id);
+  const canView=async (u,id)=>u.role==='student'?u.id===Number(id):!!(await db.prepare('SELECT 1 FROM relationships WHERE user_id=? AND student_id=?').get(u.id,Number(id)));
+  const history=async id=>(await db.prepare('SELECT * FROM progress WHERE student_id=? ORDER BY created DESC,id DESC').all(id)).map(p=>({...p,details:JSON.parse(p.details)}));
+  const save=async (u,kind,topic,score,minutes,details)=>{
+    await db.prepare('INSERT INTO progress(student_id,kind,topic,score,minutes,details,created) VALUES(?,?,?,?,?,?,?)').run(u.id,kind,topic,score,minutes,JSON.stringify(details),now());
   };
-  function session(res,u) {
+  async function session(res,u) {
     const t=token();
-    db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(hashToken(t),u.id,Date.now()+7*86400000);
-    res.setHeader('Set-Cookie','beyim_session='+t+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800'+(process.env.COOKIE_SECURE==='true'?'; Secure':''));
+    await db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(hashToken(t),u.id,Date.now()+7*86400000);
+    res.setHeader('Set-Cookie','beyim_session='+t+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800'+(process.env.COOKIE_SECURE==='true'||process.env.VERCEL?'; Secure':''));
   }
   return http.createServer(async(req,res)=>{
     const send=(code,obj)=>{res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(obj));};
@@ -39,6 +39,7 @@ export function createApp(db,{demo=demoEnabled()}={}) {
     res.setHeader('Referrer-Policy','same-origin');
     res.setHeader('X-Frame-Options','DENY');
     try {
+      await ready;
       const url=new URL(req.url,'http://'+(req.headers.host||'localhost'));
       if(!url.pathname.startsWith('/api/')) {
         const root=resolve('dist');
@@ -67,11 +68,17 @@ export function createApp(db,{demo=demoEnabled()}={}) {
       let body={};
       if(req.method==='POST') {
         if(!String(req.headers['content-type']||'').includes('application/json')) return send(415,{error:'JSON required'});
-        let raw=''; for await(const chunk of req) {raw+=chunk;if(raw.length>100000) return send(413,{error:'Request too large'});}
-        try {body=JSON.parse(raw||'{}');} catch {return send(400,{error:'Invalid JSON'});}
+        try {
+          if(req.body!==undefined) body=typeof req.body==='string'?JSON.parse(req.body):req.body;
+          else {
+            let raw=''; for await(const chunk of req) {raw+=chunk;if(raw.length>100000) return send(413,{error:'Request too large'});}
+            body=JSON.parse(raw||'{}');
+          }
+          if(!body||typeof body!=='object') return send(400,{error:'Invalid JSON'});
+        } catch {return send(400,{error:'Invalid JSON'});}
       }
       const cookie=String(req.headers.cookie||'').match(/(?:^|;\s*)beyim_session=([a-f0-9]{64})/);
-      const u=cookie?db.prepare('SELECT users.* FROM users JOIN sessions ON users.id=sessions.user_id WHERE sessions.token=? AND sessions.expires>?').get(hashToken(cookie[1]),Date.now()):null;
+      const u=cookie?await db.prepare('SELECT users.* FROM users JOIN sessions ON users.id=sessions.user_id WHERE sessions.token=? AND sessions.expires>?').get(hashToken(cookie[1]),Date.now()):null;
       const path=url.pathname;
       if(path==='/api/session'&&req.method==='GET') return send(200,{user:publicUser(u)||null,demo,ai:aiEnabled()});
       if(['/api/login','/api/register','/api/demo'].includes(path)&&req.method==='POST') {
@@ -82,22 +89,22 @@ export function createApp(db,{demo=demoEnabled()}={}) {
         if(path==='/api/demo') {
           if(!demo) return send(403,{error:'Demo is disabled'});
           if(!['student','parent','teacher'].includes(body.role)) return send(400,{error:'Choose a role'});
-          account=db.prepare('SELECT * FROM users WHERE role=? AND demo=1 ORDER BY id LIMIT 1').get(body.role);
+          account=await db.prepare('SELECT * FROM users WHERE role=? AND demo=1 ORDER BY id LIMIT 1').get(body.role);
         } else if(path==='/api/register') {
           const name=clean(body.name,80),email=clean(body.email,254).toLowerCase(),password=String(body.password||'');
           if(!name||!/^\S+@\S+\.\S+$/.test(email)||password.length<8||password.length>128||!['student','parent','teacher'].includes(body.role)) return send(400,{error:'Enter a name, valid email, role and password of 8–128 characters.'});
-          if(db.prepare('SELECT id FROM users WHERE email=?').get(email)) return send(409,{error:'Email already registered'});
+          if(await db.prepare('SELECT id FROM users WHERE email=?').get(email)) return send(409,{error:'Email already registered'});
           const code=body.role==='student'?randomBytes(6).toString('hex').toUpperCase():null;
-          const id=Number(db.prepare('INSERT INTO users(name,email,password,role,link_code) VALUES(?,?,?,?,?)').run(name,email,passwordHash(password),body.role,code).lastInsertRowid);
-          account=userById(id);
+          const id=Number((await db.prepare('INSERT INTO users(name,email,password,role,link_code) VALUES(?,?,?,?,?)').run(name,email,passwordHash(password),body.role,code)).lastInsertRowid);
+          account=await userById(id);
         } else {
-          account=db.prepare('SELECT * FROM users WHERE email=? AND demo=0').get(clean(body.email,254).toLowerCase());
+          account=await db.prepare('SELECT * FROM users WHERE email=? AND demo=0').get(clean(body.email,254).toLowerCase());
           if(!account||String(body.password||'').length>128||!passwordMatches(String(body.password||''),account.password)) return send(401,{error:'Invalid email or password'});
         }
-        session(res,account);return send(200,{user:publicUser(account),demo,ai:aiEnabled()});
+        await session(res,account);return send(200,{user:publicUser(account),demo,ai:aiEnabled()});
       }
       if(path==='/api/logout'&&req.method==='POST') {
-        if(cookie) db.prepare('DELETE FROM sessions WHERE token=?').run(hashToken(cookie[1]));
+        if(cookie) await db.prepare('DELETE FROM sessions WHERE token=?').run(hashToken(cookie[1]));
         res.setHeader('Set-Cookie','beyim_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');return send(200,{ok:true});
       }
       if(!u) return send(401,{error:'Please sign in'});
@@ -107,36 +114,36 @@ export function createApp(db,{demo=demoEnabled()}={}) {
       }
       if(path==='/api/progress'&&req.method==='GET') {
         const id=Number(url.searchParams.get('student')||u.id);
-        if(!canView(u,id)) return send(403,{error:'Access denied'});
-        return send(200,{records:history(id)});
+        if(!await canView(u,id)) return send(403,{error:'Access denied'});
+        return send(200,{records:await history(id)});
       }
       if(path==='/api/report'&&req.method==='GET') {
         const id=Number(url.searchParams.get('student')||u.id);
-        if(!canView(u,id)) return send(403,{error:'Access denied'});
-        const records=history(id),last=records[0]?.id||0;
-        const cached=db.prepare('SELECT * FROM parent_reports WHERE student_id=? AND progress_id=?').get(id,last);
+        if(!await canView(u,id)) return send(403,{error:'Access denied'});
+        const records=await history(id),last=records[0]?.id||0;
+        const cached=await db.prepare('SELECT * FROM parent_reports WHERE student_id=? AND progress_id=?').get(id,last);
         if(cached) return send(200,JSON.parse(cached.body));
         const report=await summarizeReport(records);
-        db.prepare('INSERT OR REPLACE INTO parent_reports VALUES(?,?,?,?)').run(id,last,JSON.stringify(report),now());
+        await db.prepare('INSERT OR REPLACE INTO parent_reports VALUES(?,?,?,?)').run(id,last,JSON.stringify(report),now());
         return send(200,report);
       }
       if(path==='/api/people'&&req.method==='GET') {
         if(u.role==='student') return send(403,{error:'Access denied'});
-        const people=db.prepare('SELECT users.* FROM users JOIN relationships ON users.id=relationships.student_id WHERE relationships.user_id=?').all(u.id).map(publicUser);
+        const people=(await db.prepare('SELECT users.* FROM users JOIN relationships ON users.id=relationships.student_id WHERE relationships.user_id=?').all(u.id)).map(publicUser);
         return send(200,{people});
       }
       if(path==='/api/link'&&req.method==='POST') {
         if(u.role==='student'||u.demo) return send(403,{error:'Demo accounts cannot link real students'});
-        const student=db.prepare("SELECT * FROM users WHERE role='student' AND link_code=? AND demo=0").get(clean(body.code,40).toUpperCase());
+        const student=await db.prepare("SELECT * FROM users WHERE role='student' AND link_code=? AND demo=0").get(clean(body.code,40).toUpperCase());
         if(!student) return send(404,{error:'Student code not found'});
-        db.prepare('INSERT OR IGNORE INTO relationships VALUES(?,?)').run(u.id,student.id);
+        await db.prepare('INSERT OR IGNORE INTO relationships VALUES(?,?)').run(u.id,student.id);
         return send(200,{ok:true});
       }
       if(path==='/api/settings'&&req.method==='POST') {
         if(!['en','kk','ru'].includes(body.language)) return send(400,{error:'Invalid language'});
         const level=levels.includes(body.level)&&u.role==='student'?body.level:u.level;
-        db.prepare('UPDATE users SET language=?,level=? WHERE id=?').run(body.language,level,u.id);
-        return send(200,{user:publicUser(userById(u.id))});
+        await db.prepare('UPDATE users SET language=?,level=? WHERE id=?').run(body.language,level,u.id);
+        return send(200,{user:publicUser(await userById(u.id))});
       }
       if(path==='/api/placement') {
         if(u.role!=='student') return send(403,{error:'Student account required'});
@@ -152,27 +159,27 @@ export function createApp(db,{demo=demoEnabled()}={}) {
         for(let i=0;i<levels.length;i++) {
           if(results.slice(i*2,i*2+2).every(r=>r.correct)) level=levels[i]; else break;
         }
-        db.prepare('UPDATE users SET level=? WHERE id=?').run(level,u.id);
-        save(u,'assessment','Grammar level check',score,8,{results,level});
+        await db.prepare('UPDATE users SET level=? WHERE id=?').run(level,u.id);
+        await save(u,'assessment','Grammar level check',score,8,{results,level});
         return send(200,{results,score,level});
       }
       if(path==='/api/assignments'&&req.method==='GET') {
         const student=url.searchParams.get('student');
-        if(student&&!canView(u,student)) return send(403,{error:'Access denied'});
-        const rows=student?db.prepare('SELECT * FROM assignments WHERE student_id=? ORDER BY id DESC').all(Number(student)):u.role==='teacher'?db.prepare('SELECT * FROM assignments WHERE teacher_id=? ORDER BY id DESC').all(u.id):u.role==='student'?db.prepare('SELECT * FROM assignments WHERE student_id=? ORDER BY id DESC').all(u.id):[];
-        const feedback=db.prepare('SELECT feedback.*,users.name AS sender FROM feedback JOIN users ON users.id=feedback.sender_id WHERE student_id=? ORDER BY feedback.id DESC').all(Number(student)||u.id);
+        if(student&&!await canView(u,student)) return send(403,{error:'Access denied'});
+        const rows=student?await db.prepare('SELECT * FROM assignments WHERE student_id=? ORDER BY id DESC').all(Number(student)):u.role==='teacher'?await db.prepare('SELECT * FROM assignments WHERE teacher_id=? ORDER BY id DESC').all(u.id):u.role==='student'?await db.prepare('SELECT * FROM assignments WHERE student_id=? ORDER BY id DESC').all(u.id):[];
+        const feedback=await db.prepare('SELECT feedback.*,users.name AS sender FROM feedback JOIN users ON users.id=feedback.sender_id WHERE student_id=? ORDER BY feedback.id DESC').all(Number(student)||u.id);
         return send(200,{assignments:rows,feedback});
       }
       if(['/api/assignments','/api/feedback'].includes(path)&&req.method==='POST') {
         const id=Number(body.student);
-        if(u.role!=='teacher'||!canView(u,id)) return send(403,{error:'Access denied'});
+        if(u.role!=='teacher'||!await canView(u,id)) return send(403,{error:'Access denied'});
         const message=clean(body.message,2000);
         if(!message) return send(400,{error:'Enter a message'});
         if(path==='/api/assignments') {
           const topic=topics.find(t=>t.name===body.topic);
           if(!topic) return send(400,{error:'Choose a topic'});
-          db.prepare('INSERT INTO assignments(teacher_id,student_id,topic,message,created) VALUES(?,?,?,?,?)').run(u.id,id,topic.name,message,now());
-        } else db.prepare('INSERT INTO feedback(sender_id,student_id,message,created) VALUES(?,?,?,?)').run(u.id,id,message,now());
+          await db.prepare('INSERT INTO assignments(teacher_id,student_id,topic,message,created) VALUES(?,?,?,?,?)').run(u.id,id,topic.name,message,now());
+        } else await db.prepare('INSERT INTO feedback(sender_id,student_id,message,created) VALUES(?,?,?,?)').run(u.id,id,message,now());
         return send(200,{ok:true});
       }
       const gm=path.match(/^\/api\/grammar\/(\d+)$/);
@@ -181,21 +188,21 @@ export function createApp(db,{demo=demoEnabled()}={}) {
         const topic=topics.find(t=>t.id===gm[1]);if(!topic) return send(404,{error:'Topic not found'});
         const round=Math.max(0,Math.min(10000,Number(url.searchParams.get('round')||0)|0));
         const assessment=url.searchParams.get('check')==='1';
-        const cached=db.prepare('SELECT body FROM exercise_sets WHERE student_id=? AND topic_id=? AND round=? AND assessment=?').get(u.id,topic.id,round,Number(assessment));
+        const cached=await db.prepare('SELECT body FROM exercise_sets WHERE student_id=? AND topic_id=? AND round=? AND assessment=?').get(u.id,topic.id,round,Number(assessment));
         let qs=cached?JSON.parse(cached.body):null;
         if(!qs) {
           if(req.method!=='GET') return send(400,{error:'Open the lesson before submitting answers'});
-          const weakRules=[...new Set(history(u.id).filter(p=>p.topic===topic.name).flatMap(p=>(p.details.results||[]).filter(r=>!r.correct).map(r=>r.rule)))].slice(0,6);
+          const weakRules=[...new Set((await history(u.id)).filter(p=>p.topic===topic.name).flatMap(p=>(p.details.results||[]).filter(r=>!r.correct).map(r=>r.rule)))].slice(0,6);
           qs=await generateExercises(topic,u.level,weakRules,assessment)||selectExercises(topic,round,assessment,weakRules);
-          db.prepare('INSERT OR REPLACE INTO exercise_sets VALUES(?,?,?,?,?)').run(u.id,topic.id,round,Number(assessment),JSON.stringify(qs));
+          await db.prepare('INSERT OR REPLACE INTO exercise_sets VALUES(?,?,?,?,?)').run(u.id,topic.id,round,Number(assessment),JSON.stringify(qs));
         }
         if(req.method==='GET') return send(200,{topic,questions:publicQuestions(qs)});
         if(!Array.isArray(body.answers)||body.answers.length!==qs.length) return send(400,{error:'Answer every question'});
         const results=grade(qs,body.answers),score=Math.round(100*results.filter(r=>r.correct).length/qs.length);
-        save(u,assessment?'assessment':'grammar',topic.name,score,assessment?4:8,{results,round});
+        await save(u,assessment?'assessment':'grammar',topic.name,score,assessment?4:8,{results,round});
         if(assessment&&score>=80) {
           const old=levels.indexOf(u.level), next=levels.indexOf(topic.level);
-          if(next>old) db.prepare('UPDATE users SET level=? WHERE id=?').run(topic.level,u.id);
+          if(next>old) await db.prepare('UPDATE users SET level=? WHERE id=?').run(topic.level,u.id);
         }
         const next=topics.filter(t=>t.id!==topic.id).sort((a,b)=>{
           const rank=t=>Math.max(0,levels.indexOf(t.level)-levels.indexOf(topic.level))||99;
@@ -214,7 +221,7 @@ export function createApp(db,{demo=demoEnabled()}={}) {
           const text=clean(body.text,12000);
           if(text.length<10) return send(400,{error:'Write at least 10 characters'});
           const result=skill==='speaking'?await evaluateSpeaking(text,lesson.content,u.level):await evaluateWriting(text,lesson.content,u.level);
-          save(u,skill,lesson.title,result.score,10,{text,...result});
+          await save(u,skill,lesson.title,result.score,10,{text,...result});
           return send(200,{...result});
         }
         if(!Array.isArray(body.answers)||body.answers.length!==qs.length) return send(400,{error:'Answer every question'});
@@ -224,7 +231,7 @@ export function createApp(db,{demo=demoEnabled()}={}) {
           return {correct,answer:q.answer,submitted:clean(body.answers[i]),rule:'The answer follows from the lesson content.'};
         });
         const score=Math.round(100*results.filter(r=>r.correct).length/qs.length);
-        save(u,skill,lesson.title,score,8,{results});return send(200,{results,score});
+        await save(u,skill,lesson.title,score,8,{results});return send(200,{results,score});
       }
       if(path==='/api/chat'&&req.method==='POST') {
         if(u.role!=='student') return send(403,{error:'Student account required'});
